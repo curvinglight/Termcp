@@ -975,14 +975,33 @@ specified", quoting a path the caller never wrote. The receipt names the resolve
 path (D:\tmp\report.csv -> /tmp/report.csv); read that line before believing the
 file was the one you meant.
 
-To send a file that lives on the CALLER's machine, upload it over HTTP:
+To send a file that lives on the CALLER's machine, ask for the transfer URL and
+upload the bytes to it:
 
-  curl -T report.csv 'http://<instance>/api/sessions/<id>/files/upload?path=/tmp/r.csv'
+  get a1f3 file /tmp/r.csv --op urls
+  curl --data-binary @report.csv '<upload_url from that reply>'
 
-The same URL is already in file_stat and file_urls as upload_url -- path included,
-built from the address you reached this instance on. --local-path remains right when the bytes
-are already beside the daemon -- a staging file from an earlier download, a file a
-pipeline wrote -- where sending them through the caller would be a wasted hop.
+file_stat returns the same URL. POST and PUT both work (curl -T sends PUT). The
+URL carries a short-lived ticket -- one operation, one session, one path, not the
+instance token -- so an agent whose MCP client holds the token but never shows it
+to the model can still move the bytes. The ticket expires; ask for a new URL.
+When the session is under review for file writes the URL deliberately carries NO
+ticket: an HTTP upload would skip the review, so the write must go through the
+tool surface instead.
+
+THE SAME URL, THE OTHER DIRECTION: download_url is built the same way. GET it
+(curl -o local-file '<download_url>') to bring a file back.
+
+--local-path remains right when the bytes are already beside the daemon -- a
+staging file from an earlier download, a file a pipeline wrote -- where sending
+them through the caller would be a wasted hop.
+
+--data IS LITERAL, AND THE REPLY SAYS SO WHEN IT LOOKS LIKE A CALL. There is no
+shell here, so --data '$(cat /tmp/x)' writes the characters $(cat /tmp/x) and
+answers 200. A value that starts with $( or a backtick now comes back with a
+warning. To send bulk content, pass it as a value and reference the whole word:
+
+  write a1f3 file /tmp/x --data $1     args: ["the whole content"]
 
 IT CAN ALSO BE THE DESTINATION OF A PIPELINE. read a1f3:1 | write b2c4 file /tmp/x
 copies bytes between two nodes without them passing through the caller's context;
@@ -1137,7 +1156,10 @@ perm, link and fs take a SUB-ACTION via --op:
 
 --local-path and --remote-path are DIFFERENT HOSTS: which machine each one names
 depends on the direction, so read them as "the file on that side", not as a
-local file and a remote file. A path outside the session's whitelist is refused.
+local file and a remote file. --local-path is read (or written) by the DAEMON,
+never by the machine the caller runs on; to move a caller-side file, use the
+ticketed upload_url / download_url (help write). A path outside the session's
+whitelist is refused.
 Credentials are never echoed; a write reports bytes written, not content.`
 
 // extDetail is the extension directive's flag map and the two kinds that

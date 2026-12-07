@@ -32,6 +32,7 @@ import (
 	"github.com/open-mcp-ai/termcp/internal/sshconfig"
 	"github.com/open-mcp-ai/termcp/internal/sshserver"
 	"github.com/open-mcp-ai/termcp/internal/storage"
+	"github.com/open-mcp-ai/termcp/internal/urlticket"
 	"github.com/open-mcp-ai/termcp/internal/webui"
 )
 
@@ -324,6 +325,22 @@ func runServer(cfg *config.Config, idleTimeoutArg string, idleTimeout time.Durat
 		verifier = v
 	}
 
+	// File-transfer URLs may carry a short-lived ticket instead of the deployment
+	// token. The token is what the MCP CLIENT holds; the model driving the tools
+	// never sees it, so an upload_url behind the token auth answered 401 to the one
+	// caller it was built for. The signer is created only when auth is on: without
+	// it the routes already accept an unauthenticated request, and a ticket would
+	// be a credential nobody needed. See internal/urlticket.
+	var urlTickets *urlticket.Signer
+	if verifier != nil {
+		signer, err := urlticket.NewSigner()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cannot generate transfer ticket key: %v\n", err)
+			os.Exit(1)
+		}
+		urlTickets = signer
+	}
+
 	slog.SetDefault(slog.New(buildLogHandler(cfg)))
 	slog.Info("termcp server started", "version", versionString())
 
@@ -387,6 +404,8 @@ func runServer(cfg *config.Config, idleTimeoutArg string, idleTimeout time.Durat
 
 	mcpOpts := []mcpmod.Option{mcpmod.WithHTTPServer(mainSrv)}
 	mcpSrv := mcpmod.New(sessMgr, msgMgr, sshStore, forwardMgr, versionString(), mcpOpts...)
+	// The file URLs this server hands out carry the ticket the HTTP side verifies.
+	mcpSrv.SetURLTickets(urlTickets)
 	// Same embedded docs the Web UI serves over HTTP feed the `learn-api` prompt.
 	// No MCP resources: the tool surface describes itself (see internal/mcp/docs.go).
 	mcpSrv.SetDocsFS(webui.Assets())
@@ -403,7 +422,7 @@ func runServer(cfg *config.Config, idleTimeoutArg string, idleTimeout time.Durat
 	// (it registers later, and ServeMux refuses overlaps rather than overriding),
 	// so no existing route can be shadowed by it.
 	mux.Handle("POST /api/term", mcpSrv.TermHandler())
-	webuiH := &webui.Handler{Sessions: sessMgr, MsgMgr: msgMgr, SSH: sshStore, ForwardMgr: forwardMgr, Extensions: extReconciler, NoInternal: cfg.NoInternal, Version: versionString(), Daemon: isDaemonChild, StartedAt: time.Now().UTC().Format(time.RFC3339)}
+	webuiH := &webui.Handler{Sessions: sessMgr, MsgMgr: msgMgr, SSH: sshStore, ForwardMgr: forwardMgr, Extensions: extReconciler, NoInternal: cfg.NoInternal, Version: versionString(), Daemon: isDaemonChild, StartedAt: time.Now().UTC().Format(time.RFC3339), URLTickets: urlTickets}
 	// The effective countdown is published at GET /api/daemon so the stdio
 	// bridge can ping faster than it (see daemon.InstanceInfo.IdleTimeoutMS).
 	if isDaemonChild {
@@ -436,7 +455,10 @@ func runServer(cfg *config.Config, idleTimeoutArg string, idleTimeout time.Durat
 	mcpSrv.SetConnectionsListener(webuiH.NotifyClientsChanged)
 
 	if verifier != nil {
-		mainSrv.Handler = auth.Middleware(verifier, mux)
+		// The ticket check is the one second credential: it reaches only the two
+		// transfer routes, and only for the exact operation/session/path its
+		// signature names (verifyFileTicket parses those from the request).
+		mainSrv.Handler = auth.Middleware(verifier, mux, auth.WithTicketCheck(webuiH.VerifyFileTicket))
 	}
 
 	host := strings.TrimSpace(cfg.Host)

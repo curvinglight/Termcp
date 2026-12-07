@@ -193,13 +193,43 @@ func isPublicDoc(r *http.Request) bool {
 	return ok
 }
 
+// Option customizes Middleware.
+type Option func(*middlewareOptions)
+
+type middlewareOptions struct {
+	ticket func(*http.Request) bool
+}
+
+// WithTicketCheck accepts a request for which check returns true without the
+// deployment token.
+//
+// The check owns the entire decision, including WHERE it applies: the middleware
+// does not scope it to a path, because the only caller that uses it (termcp's
+// file-transfer routes) already parses the route out of the request to sign what
+// the ticket names. A check that returned true for every request would make
+// tickets a second deployment token, so the contract is stated here and pinned
+// by the webui tests that exercise it.
+func WithTicketCheck(check func(*http.Request) bool) Option {
+	return func(o *middlewareOptions) { o.ticket = check }
+}
+
 // Middleware wraps next so every request must carry a valid token. The static
 // documentation endpoints (publicPaths) bypass the check. For any other path,
 // a missing or invalid credential is answered with 401 plus a Basic challenge,
 // which makes browsers show their native username/password dialog (username is
-// ignored, password is the token). A nil or unconfigured verifier denies
-// everything except the public documentation (fail closed).
-func Middleware(v *Verifier, next http.Handler) http.Handler {
+// ignored, password is the token). With no Option, a nil or unconfigured
+// verifier denies everything except the public documentation (fail closed).
+//
+// An Option may add a narrower credential (see WithTicketCheck). It is consulted
+// only after the ordinary token shapes fail, so a request carrying a valid token
+// keeps exactly the authentication path it had.
+func Middleware(v *Verifier, next http.Handler, opts ...Option) http.Handler {
+	var o middlewareOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isPublicDoc(r) {
 			next.ServeHTTP(w, r)
@@ -220,6 +250,10 @@ func Middleware(v *Verifier, next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
+		}
+		if o.ticket != nil && o.ticket(r) {
+			next.ServeHTTP(w, r)
+			return
 		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="termcp", charset="UTF-8"`)
 		http.Error(w, "unauthorized: send Authorization: Bearer <token>, Basic with the token as password, or the termcp_token cookie", http.StatusUnauthorized)

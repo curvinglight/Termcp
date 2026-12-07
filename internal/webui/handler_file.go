@@ -17,6 +17,7 @@ import (
 	"github.com/open-mcp-ai/termcp/internal/clock"
 	"github.com/open-mcp-ai/termcp/internal/session"
 	"github.com/open-mcp-ai/termcp/internal/sftp"
+	"github.com/open-mcp-ai/termcp/internal/urlticket"
 	"github.com/open-mcp-ai/termcp/pkg/api"
 )
 
@@ -53,6 +54,53 @@ func (h *Handler) resolveFileSession(sessionID, tool string, paths [][2]string, 
 		return nil, nil, false
 	}
 	return sess, sshClient, true
+}
+
+// VerifyFileTicket reports whether r carries a valid ticket for exactly the
+// file transfer it addresses.
+//
+// It is the auth middleware's narrow second credential (auth.WithTicketCheck):
+// an agent whose MCP client holds the deployment token can ask the tool for an
+// upload_url, but it never sees that token, so the URL has to authenticate
+// itself. The ticket inside it names one operation, one session and one path —
+// this function parses those three out of the REQUEST and asks the signer
+// whether the ticket is for them. Anything else is refused: a ticket for a
+// download does not authorize an upload, a ticket for session A does not
+// address session B, and a path swapped in the query invalidates the ticket.
+//
+// The capability whitelist and the review queue are NOT asked here. They are
+// enforced by resolveFileSession when the handler runs (and the MCP side withholds
+// upload tickets from sessions under review before it ever signs one), so this
+// function answers only "is this URL the one that was issued?".
+func (h *Handler) VerifyFileTicket(r *http.Request) bool {
+	if h == nil || h.URLTickets == nil || r == nil {
+		return false
+	}
+	op := ""
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		op = urlticket.OpDownload
+	case http.MethodPost, http.MethodPut:
+		op = urlticket.OpUpload
+	default:
+		return false
+	}
+	const prefix = "/api/sessions/"
+	suffix := "/files/" + op
+	p := r.URL.Path
+	if !strings.HasPrefix(p, prefix) || !strings.HasSuffix(p, suffix) {
+		return false
+	}
+	sid := strings.TrimSuffix(strings.TrimPrefix(p, prefix), suffix)
+	if sid == "" || strings.Contains(sid, "/") {
+		return false
+	}
+	q := r.URL.Query()
+	ticket, path := q.Get("ticket"), q.Get("path")
+	if ticket == "" || path == "" {
+		return false
+	}
+	return h.URLTickets.Verify(ticket, op, sid, path)
 }
 
 func (h *Handler) handleListFiles(w http.ResponseWriter, r *http.Request) {

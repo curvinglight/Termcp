@@ -14,6 +14,7 @@ import (
 	"github.com/open-mcp-ai/termcp/internal/message"
 	"github.com/open-mcp-ai/termcp/internal/session"
 	"github.com/open-mcp-ai/termcp/internal/sshconfig"
+	"github.com/open-mcp-ai/termcp/internal/urlticket"
 )
 
 // embeddedStaticServer serves index.html, inline page script, and vendor/xterm at URL / and /vendor/... .
@@ -93,6 +94,12 @@ type Handler struct {
 	// lines can be approved. It exists so the queue can gate operations it does
 	// not itself know how to perform.
 	ExecuteOperation func(approval.Request) error
+
+	// URLTickets verifies the short-lived credentials embedded in the file
+	// transfer URLs (see internal/urlticket). nil means no ticket can authorize
+	// a request; the routes then require the ordinary deployment token. main
+	// wires this when HTTP auth is on.
+	URLTickets *urlticket.Signer
 
 	sessHub   *sessionListHub
 	notifyHub *uiNotifyHub
@@ -235,7 +242,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/sessions/{id}/files", h.handleListFiles)
 	mux.HandleFunc("GET /api/sessions/{id}/files/download", h.handleDownloadFile)
 	mux.HandleFunc("PUT /api/sessions/{id}/files", h.handleRenameFile)
+	// Both methods reach the same handler because both spellings are in use:
+	// `curl --data-binary @file URL` sends POST, while `curl -T file URL` — the
+	// command termcp's own help used to print — sends PUT. A route that named
+	// only POST answered the documented command with 404 after the caller had
+	// already solved the credential problem, which read as "the URL is wrong".
 	mux.HandleFunc("POST /api/sessions/{id}/files/upload", h.handleUploadFile)
+	mux.HandleFunc("PUT /api/sessions/{id}/files/upload", h.handleUploadFile)
 	mux.HandleFunc("DELETE /api/sessions/{id}/files", h.handleDeleteFile)
 	mux.HandleFunc("POST /api/sessions/{id}/files/dir", h.handleMakeDir)
 

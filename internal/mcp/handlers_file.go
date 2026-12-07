@@ -8,13 +8,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 	pkgsftp "github.com/pkg/sftp"
 
+	"github.com/open-mcp-ai/termcp/internal/approval"
+	"github.com/open-mcp-ai/termcp/internal/capability"
 	"github.com/open-mcp-ai/termcp/internal/clock"
+	"github.com/open-mcp-ai/termcp/internal/session"
 	filesftp "github.com/open-mcp-ai/termcp/internal/sftp"
 	"github.com/open-mcp-ai/termcp/internal/task"
+	"github.com/open-mcp-ai/termcp/internal/urlticket"
 	"github.com/open-mcp-ai/termcp/pkg/api"
 )
 
@@ -168,7 +173,11 @@ func (s *Server) handleFileWrite(ctx context.Context, request mcpgo.CallToolRequ
 		if err != nil {
 			return fileErr(err, remotePath), nil
 		}
-		return jsonResult(map[string]any{"ok": true, "bytes_written": n}), nil
+		out := map[string]any{"ok": true, "bytes_written": n}
+		if warning := literalSubstitutionWarning(data, mode); warning != "" {
+			out["warning"] = warning
+		}
+		return jsonResult(out), nil
 	}
 
 	// A LOCAL FILE IS A TRANSFER, AND A TRANSFER IS ALWAYS ASYNC (#158). The caller is
@@ -284,11 +293,17 @@ func (s *Server) handleFileStat(ctx context.Context, request mcpgo.CallToolReque
 	// "connection refused", which reads as "the server is down" rather than "this
 	// URL is addressed to someone else".
 	sessID := sess.ID
-	base := s.originFor(ctx)
-	m["download_url"] = base + "/api/sessions/" + sessID + "/files/download?path=" + url.QueryEscape(remotePath)
+	// A TICKET RIDES IN THE URL when this session may perform the operation. The
+	// caller is usually an agent whose MCP client holds the deployment token and
+	// never hands it to the model, so an unticketed URL answered 401 to the only
+	// caller the URL was built for. The ticket is scoped to this operation, this
+	// session and this path; see fileTransferURL.
+	m["download_url"] = s.fileTransferURL(ctx, sessID, urlticket.OpDownload, remotePath, nil,
+		transferTicketAllowed(sess, urlticket.OpDownload, remotePath))
 	// The upload takes its path from the query (handleUploadFile), so a URL without
 	// one is a URL the caller cannot use as it stands.
-	m["upload_url"] = base + "/api/sessions/" + sessID + "/files/upload?path=" + url.QueryEscape(remotePath)
+	m["upload_url"] = s.fileTransferURL(ctx, sessID, urlticket.OpUpload, remotePath, nil,
+		transferTicketAllowed(sess, urlticket.OpUpload, remotePath))
 	m["session_id"] = sessID
 	return jsonResult(m), nil
 }
@@ -381,7 +396,7 @@ func (s *Server) handleGetFileURLs(ctx context.Context, request mcpgo.CallToolRe
 	// api.AppendResponseHeaders): the caller's list is folded into the query, so
 	// whoever opens it later — curl, a browser — gets the headers without
 	// anything else passing them along.
-	q := url.Values{"path": {remotePath}}
+	q := url.Values{}
 	headers, bad := responseHeadersArg(args)
 	if bad != nil {
 		return bad, nil
@@ -391,15 +406,15 @@ func (s *Server) handleGetFileURLs(ctx context.Context, request mcpgo.CallToolRe
 	}
 	// The same rule as file_stat: the caller's origin, so the URLs address the
 	// instance where the caller found it (a LAN IP, a proxy name, a tunnel).
-	base := s.originFor(ctx)
 	// The upload URL carries the path but not the response headers: those frame the
 	// download's body, and an upload has no response body to describe.
-	upload := url.Values{"path": {remotePath}}
 	return jsonResult(map[string]any{
-		"download_url": base + "/api/sessions/" + sess.ID + "/files/download?" + q.Encode(),
-		"upload_url":   base + "/api/sessions/" + sess.ID + "/files/upload?" + upload.Encode(),
-		"session_id":   sess.ID,
-		"remote_path":  remotePath,
+		"download_url": s.fileTransferURL(ctx, sess.ID, urlticket.OpDownload, remotePath, q,
+			transferTicketAllowed(sess, urlticket.OpDownload, remotePath)),
+		"upload_url": s.fileTransferURL(ctx, sess.ID, urlticket.OpUpload, remotePath, nil,
+			transferTicketAllowed(sess, urlticket.OpUpload, remotePath)),
+		"session_id":  sess.ID,
+		"remote_path": remotePath,
 	}), nil
 }
 
@@ -787,4 +802,86 @@ func isWindowsDrivePrefixedPath(p string) bool {
 		return false
 	}
 	return p[3] == '/' || p[3] == '\\'
+}
+
+// urlTicketTTL bounds how long a transfer URL stays usable. Ten minutes covers
+// the ordinary "ask for the URL, fetch it in the next call" loop with room for a
+// slow turn, and still limits what a URL that leaked into a log can do.
+const urlTicketTTL = 10 * time.Minute
+
+// SetURLTickets gives this server the signer used to embed transfer credentials
+// in upload_url/download_url. nil disables tickets: the URLs then need the
+// instance token exactly as they always did. main sets this when HTTP auth is on.
+func (s *Server) SetURLTickets(t *urlticket.Signer) { s.urlTickets = t }
+
+// fileTransferURL builds one of the two transfer URLs for a session and path.
+//
+// THE TICKET IS THE PART THAT MAKES THE URL USABLE BY AN AGENT. The caller that
+// asked for it authenticated to the MCP door with the deployment token, but the
+// model never sees that token — the MCP client holds it. Without a ticket, the
+// documented answer ("POST the file to upload_url") is a 401 for the one caller
+// the URL was built for, which is how A/B/C topologies ended up with no working
+// file path at all. The ticket is scoped to this operation, session and path,
+// and expires (see internal/urlticket).
+func (s *Server) fileTransferURL(ctx context.Context, sessID, op, remotePath string, extra url.Values, withTicket bool) string {
+	q := url.Values{}
+	for k, values := range extra {
+		q[k] = values
+	}
+	q.Set("path", remotePath)
+	if withTicket && s.urlTickets != nil {
+		if tok := s.urlTickets.Sign(op, sessID, remotePath, urlTicketTTL); tok != "" {
+			q.Set("ticket", tok)
+		}
+	}
+	return s.originFor(ctx) + "/api/sessions/" + sessID + "/files/" + op + "?" + q.Encode()
+}
+
+// transferTicketAllowed reports whether a URL for this operation may carry a
+// ticket.
+//
+// TWO GATES, BOTH BORROWED FROM THE SURFACES THAT ALREADY ENFORCE THEM. The
+// capability whitelist is checked here so a restricted session is not handed a
+// URL that would answer 403 anyway; the review gate for file writes is checked
+// because the REST upload route is the operator's surface and deliberately not
+// reviewed. Issuing an upload ticket during review would be a key to that
+// surface — the agent could write bytes a human never saw — so the ticket is
+// withheld and the URL keeps requiring the deployment token.
+func transferTicketAllowed(sess *session.Session, op, remotePath string) bool {
+	if sess == nil {
+		return false
+	}
+	r := sess.Restriction()
+	switch op {
+	case urlticket.OpUpload:
+		return !sess.GatesKind(approval.KindFileWrite) &&
+			r.Allows(capability.FileWrite) && r.AllowsPath(remotePath)
+	case urlticket.OpDownload:
+		return r.Allows(capability.FileRead) && r.AllowsPath(remotePath)
+	}
+	return false
+}
+
+// literalSubstitutionWarning names the silent failure an agent hits when it
+// assumes cmd is a shell.
+//
+// `write ... --data $(cat /tmp/x)` writes the 12 characters `$(cat /tmp/x)` and
+// answers 200 with a byte count, which reads as success. That is the documented
+// design — a value is the caller's bytes, nothing is evaluated — but a caller
+// who meant "send this file's content" cannot see the mistake in the reply. The
+// warning does not refuse the write: writing shell source that itself contains
+// $(...) is legitimate. It points at the route that carries bulk content: the
+// value arrives through args/vars, or through the ticketed upload URL.
+func literalSubstitutionWarning(data, mode string) string {
+	if mode == "hex" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(data)
+	if !strings.HasPrefix(trimmed, "$(") && !strings.HasPrefix(trimmed, "`") {
+		return ""
+	}
+	return "the data starts with a shell-substitution spelling ($( or `) and was written LITERALLY: " +
+		"cmd is not a shell and nothing is evaluated. If the intent was to send a file's bytes, " +
+		"use the ticketed upload_url (get <session> file <path> --op urls) or pass the value " +
+		"through vars/args and reference the whole word (--data $1)."
 }

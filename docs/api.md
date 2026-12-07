@@ -143,6 +143,16 @@ Constraints:
   kept only the hash — `termcp daemon` management, `termcp stdio` — can
   still authenticate. The hash then doubles as a secret.
 - Tokens are never logged and must not go into URLs (query strings) — use headers.
+- The one credential that MAY ride in a URL is a **file-transfer ticket**:
+  `file_stat` / `file_urls` append a `ticket` parameter to `upload_url` and
+  `download_url`. It is HMAC-signed for one operation, one session and one
+  remote path, expires in minutes, and is not the deployment token — it cannot
+  list sessions, open a terminal or reach another path. That is what lets an
+  agent whose MCP client holds the token (and never shows it to the model) move
+  bytes over HTTP. When review mode holds file writes for the session, the
+  upload URL is issued **without** a ticket on purpose: the REST upload route is
+  the operator's surface and is not reviewed, so a ticket there would be an
+  approval bypass.
 - Public exception: the documentation endpoint `/api.md`
   (GET/HEAD only, no data inside) are served **without** credentials, so agents
   and scripts can fetch the docs before they have a token. All other surfaces
@@ -1061,6 +1071,9 @@ Response 200:
 
 Downloads a file. Supports HTTP Range.
 
+The `download_url` returned by `file_stat` / `file_urls` carries a short-lived
+`ticket` query parameter (see §3), so it works without the deployment token.
+
 | Parameter | Type | Meaning |
 |-----------|------|---------|
 | `path` | query | File path |
@@ -1072,15 +1085,25 @@ Framing headers (`Content-Length`, `Content-Range`, `Transfer-Encoding`, `Connec
 Response: application/octet-stream (Range/206 Partial Content supported)
 ```
 
-### `POST /api/sessions/{id}/files/upload`
+### `POST / PUT /api/sessions/{id}/files/upload`
 
-Uploads a file. Accepts multipart/form-data or a raw body.
+Uploads a file. Accepts multipart/form-data or a raw body. Both methods reach
+the same handler: `curl --data-binary @file` sends POST, `curl -T file` sends
+PUT.
+
+The `upload_url` returned by `file_stat` / `file_urls` carries the path and a
+short-lived `ticket` (see §3), so an agent holding only that URL can upload
+without the deployment token. Without a ticket the route needs the ordinary
+Authorization credential. When review mode holds file writes for the session,
+the URL is issued without a ticket deliberately (the upload would bypass the
+review).
 
 | Parameter | Type | Meaning |
 |-----------|------|---------|
 | `path` | query | Target path |
 | `offset` | query | Write offset, default 0 |
 | Content-Range | header | Resume support |
+| `ticket` | query | Short-lived transfer credential (present on `upload_url`) |
 
 ```
 Response 200: { "bytes_written": 1024 }

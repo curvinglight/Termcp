@@ -399,3 +399,50 @@ func TestMiddleware_PublicDocsFailClosedWithoutVerifier(t *testing.T) {
 		t.Fatalf("nil verifier: GET /api/sessions = %d, want 401", rr.Code)
 	}
 }
+
+// TestMiddleware_TicketCheckIsANarrowSecondCredential pins the contract of
+// WithTicketCheck: the check is consulted only after the ordinary token shapes
+// fail, it decides alone which requests it accepts, and a request it refuses
+// still gets the ordinary 401. The webui side owns the scoping (one route, one
+// session, one path); this test owns the middleware half — that the hook is
+// reachable without credentials and cannot be skipped by a wrong token.
+func TestMiddleware_TicketCheckIsANarrowSecondCredential(t *testing.T) {
+	v, _ := NewVerifier("secret", "")
+	const financed = "/api/sessions/sid/files/upload"
+	check := func(r *http.Request) bool {
+		return r.URL.Path == financed && r.URL.Query().Get("ticket") == "good"
+	}
+	h := Middleware(v, okHandler(), WithTicketCheck(check))
+
+	// No deployment token, a ticket the check recognises: allowed.
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, financed+"?ticket=good", nil))
+	if rr.Code != http.StatusOK {
+		t.Errorf("the ticket's own route = %d, want 200", rr.Code)
+	}
+
+	// The same ticket on any other path is not a deployment credential.
+	for _, p := range []string{"/", "/api/sessions", "/api/sessions/sid/files/download?ticket=good"} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, p, nil))
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("GET %s with a file ticket = %d, want 401", p, rr.Code)
+		}
+	}
+
+	// A wrong ticket is still a 401.
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, financed+"?ticket=bad", nil))
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("a wrong ticket = %d, want 401", rr.Code)
+	}
+
+	// And a valid bearer keeps working without the ticket.
+	rr = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/sessions", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Errorf("a valid bearer = %d, want 200", rr.Code)
+	}
+}

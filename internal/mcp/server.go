@@ -15,6 +15,7 @@ import (
 	"github.com/open-mcp-ai/termcp/internal/session"
 	"github.com/open-mcp-ai/termcp/internal/sshconfig"
 	"github.com/open-mcp-ai/termcp/internal/task"
+	"github.com/open-mcp-ai/termcp/internal/urlticket"
 )
 
 // Server wraps the MCP SSE server, streamable HTTP handler, and tool handlers.
@@ -30,6 +31,10 @@ type Server struct {
 	baseURL      string // http://host:port, set from Start()
 	docsFS       fs.FS  // embedded agent docs, set via SetDocsFS
 	NoInternal   bool   // when true, hide and refuse the built-in loopback profile
+	// urlTickets signs the short-lived credentials embedded in the file transfer
+	// URLs file_stat and file_urls return. nil when the instance runs without HTTP
+	// auth — the URLs work as they are — and in tests that do not exercise them.
+	urlTickets *urlticket.Signer
 	// ManageSSHConfigs enables the profile write actions (create/edit/copy/delete)
 	// of the `profile` directive; main sets it from --mcp-manage-ssh-configs.
 	ManageSSHConfigs bool

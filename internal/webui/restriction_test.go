@@ -23,6 +23,7 @@ import (
 // that serves it, the session, and its primary shell id.
 type restProbe struct {
 	mux        *http.ServeMux
+	handler    *Handler
 	sess       *session.Session
 	sessMgr    *session.Manager
 	shellID    string
@@ -40,6 +41,7 @@ func (p *restProbe) withExtensions(t *testing.T) {
 	mux := http.NewServeMux()
 	h.Register(mux)
 	p.mux = mux
+	p.handler = h
 }
 
 // newRestProbe builds a running session whose capabilities were trimmed the way
@@ -80,7 +82,7 @@ func newRestProbe(t *testing.T, allow, paths []string) restProbe {
 	h := &Handler{Sessions: sessMgr, MsgMgr: msgMgr, ForwardMgr: fwdMgr}
 	mux := http.NewServeMux()
 	h.Register(mux)
-	return restProbe{mux: mux, sess: sess, sessMgr: sessMgr, shellID: sess.PrimaryShellID(), dataDir: dir, forwardMgr: fwdMgr}
+	return restProbe{mux: mux, handler: h, sess: sess, sessMgr: sessMgr, shellID: sess.PrimaryShellID(), dataDir: dir, forwardMgr: fwdMgr}
 }
 
 func (p restProbe) post(t *testing.T, path, body string) int {
